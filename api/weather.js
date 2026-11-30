@@ -121,7 +121,8 @@ async function handleMidTyp01(res, KEY, type, regId, tmFc) {
     + `?reg=${regId}&tmfc1=${tmfc10}&tmfc2=${tmfc10}&disp=0&help=0&authKey=${KEY}`;
 
   try {
-    const r = await fetch(url, { signal: AbortSignal.timeout(KMA_TIMEOUT_MS) });
+    // 이전 발표 보충용이라 오래 기다리지 않는다
+    const r = await fetch(url, { signal: AbortSignal.timeout(8000) });
     // typ01 텍스트는 EUC-KR로 내려온다. r.text()로 읽으면 하늘상태(wf) 한글이 깨진다.
     const buf = await r.arrayBuffer();
     let text;

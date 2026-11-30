@@ -438,10 +438,12 @@ async function fetchMid(regId,dayOff){
   const TMS=[0,1,2,3].map(midTmFcSeq);
   const SHIFTS=TMS.map(t=>ymdDiff(t.substring(0,8),today));
 
-  const get=async(type,reg,tm)=>{
+  // limit(ms)을 주면 그 시간 안에 안 오면 기다리지 않고 넘어간다 (받는 건 뒤에서 계속돼 다음엔 바로 쓴다)
+  const get=async(type,reg,tm,limit)=>{
     try{
-      const r=await cfetch(`/api/weather?type=${type}&regId=${reg}&tmFc=${tm}`);
-      return await r.json();
+      const p=cfetch(`/api/weather?type=${type}&regId=${reg}&tmFc=${tm}`).then(r=>r.json());
+      if(!limit) return await p;
+      return await Promise.race([p,new Promise(ok=>setTimeout(()=>ok({__err:'응답 지연 — 생략'}),limit))]);
     }catch(e){ return {__err:e.message}; }
   };
 
@@ -449,10 +451,12 @@ async function fetchMid(regId,dayOff){
   // {응답:{헤더:{결과코드:'03', 결과메시지:'데이터 없음'}}}가 돌아와 병합이 무력화된다.
   // typ01 텍스트는 과거 발표 조회가 되므로, 최신 발표만 typ02로 받고 보충은 typ01로 받는다.
   // 육상·기온을 동시에 받는다 (예전에는 육상을 받은 뒤에 기온을 받아 시간이 두 배였다)
+  // 이전 발표(i>0)는 빈 칸 보충용이라 4초 넘게 기다리지 않는다
   const packs=await Promise.all(TMS.map(async (tm,i)=>{
+    const lim=i===0?0:4000;
     const [land,temp]=await Promise.all([
-      get(i===0?'mid_land2':'mid_land',landReg,tm),
-      get(i===0?'mid_temp2':'mid_temp',regId,tm)
+      get(i===0?'mid_land2':'mid_land',landReg,tm,lim),
+      get(i===0?'mid_temp2':'mid_temp',regId,tm,lim)
     ]);
     return {land,temp};
   }));
