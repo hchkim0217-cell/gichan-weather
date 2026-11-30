@@ -108,7 +108,7 @@ main{padding:12px;max-width:680px;margin:0 auto}
   <div class="logo">기찬</div>
   <div class="hd"><h1>기찬시설관리(주)</h1><p>현장 시공·안전 통합 관리 시스템</p></div>
   <div class="hclock"><span id="clock"></span><span id="lupd"></span></div>
-  <button id="hrefresh" class="hrefresh" onclick="doLoad()" aria-label="새로고침" title="새로고침">🔄</button>
+  <button id="hrefresh" class="hrefresh" onclick="hardReload()" aria-label="새로고침" title="새로고침">🔄</button>
 </header>
 
 <main>
@@ -138,7 +138,7 @@ main{padding:12px;max-width:680px;margin:0 auto}
 
   <div class="errbox" id="errbox" style="display:none">
     <span id="errmsg"></span>
-    <button class="rbtn" onclick="doLoad()">재시도</button>
+    <button class="rbtn" onclick="hardReload()">재시도</button>
   </div>
 
   <div id="result" style="display:none">
@@ -170,7 +170,7 @@ main{padding:12px;max-width:680px;margin:0 auto}
     <div id="safety"></div>
     <div class="footer">
       <div style="font-size:12px;color:#94a3b8">참조 &nbsp;<span class="sbadge" id="srcbadge"></span></div>
-      <button class="refbtn" onclick="doLoad()">🔄 새로고침</button>
+      <button class="refbtn" onclick="hardReload()">🔄 새로고침</button>
     </div>
   </div>
 
@@ -288,14 +288,28 @@ function calcDew(t,rh){
 }
 const hh=h=>`${String(Math.max(0,Math.min(23,h))).padStart(2,'0')}:00`;
 
+// ── 받은 응답 재사용 ────────────────────────────────────────────────
+// 오늘·내일·모레는 같은 단기예보 한 건을 나눠 보여준다. 탭을 바꿀 때마다 기상청에 다시 묻지 않도록
+// 주소별 응답을 10분간 기억한다 (주소에 발표시각이 들어가 있어 새 발표가 나오면 자동으로 새로 받는다).
+const FMEMO=new Map(), FMEMO_TTL=10*60*1000;
+function cfetch(url){
+  const hit=FMEMO.get(url);
+  if(hit&&Date.now()-hit.t<FMEMO_TTL) return hit.p.then(r=>r.clone());
+  const p=fetch(url).then(r=>{ if(!r.ok) FMEMO.delete(url); return r; },e=>{ FMEMO.delete(url); throw e; });
+  FMEMO.set(url,{t:Date.now(),p});
+  return p.then(r=>r.clone());
+}
+// 새로고침 버튼은 기억한 응답을 버리고 새로 받는다
+function hardReload(){ FMEMO.clear(); doLoad(); }
+
 // ── 단기예보 + 초단기예보 병합 ───────────────────────────────────────
 async function fetchShort(la,lo,dayOff){
   const{nx,ny}=toGrid(la,lo);
   const sb=getShortBase(), ub=getUltraBase();
 
   // 두 API 병렬 호출
-  const reqs=[fetch(`/api/weather?type=short&nx=${nx}&ny=${ny}&base_date=${sb.base_date}&base_time=${sb.base_time}`)];
-  if(dayOff===0) reqs.push(fetch(`/api/weather?type=ultra_short&nx=${nx}&ny=${ny}&base_date=${ub.base_date}&base_time=${ub.base_time}`));
+  const reqs=[cfetch(`/api/weather?type=short&nx=${nx}&ny=${ny}&base_date=${sb.base_date}&base_time=${sb.base_time}`)];
+  if(dayOff===0) reqs.push(cfetch(`/api/weather?type=ultra_short&nx=${nx}&ny=${ny}&base_date=${ub.base_date}&base_time=${ub.base_time}`));
   const responses=await Promise.all(reqs);
   if(!responses[0].ok){
     let why='';
@@ -426,7 +440,7 @@ async function fetchMid(regId,dayOff){
 
   const get=async(type,reg,tm)=>{
     try{
-      const r=await fetch(`/api/weather?type=${type}&regId=${reg}&tmFc=${tm}`);
+      const r=await cfetch(`/api/weather?type=${type}&regId=${reg}&tmFc=${tm}`);
       return await r.json();
     }catch(e){ return {__err:e.message}; }
   };
@@ -434,10 +448,14 @@ async function fetchMid(regId,dayOff){
   // typ02 JSON은 과거 발표시각(tmFc)을 받아주지 않는다 — 이전 발표를 요청하면
   // {응답:{헤더:{결과코드:'03', 결과메시지:'데이터 없음'}}}가 돌아와 병합이 무력화된다.
   // typ01 텍스트는 과거 발표 조회가 되므로, 최신 발표만 typ02로 받고 보충은 typ01로 받는다.
-  const packs=await Promise.all(TMS.map(async (tm,i)=>({
-    land:await get(i===0?'mid_land2':'mid_land',landReg,tm),
-    temp:await get(i===0?'mid_temp2':'mid_temp',regId,tm)
-  })));
+  // 육상·기온을 동시에 받는다 (예전에는 육상을 받은 뒤에 기온을 받아 시간이 두 배였다)
+  const packs=await Promise.all(TMS.map(async (tm,i)=>{
+    const [land,temp]=await Promise.all([
+      get(i===0?'mid_land2':'mid_land',landReg,tm),
+      get(i===0?'mid_temp2':'mid_temp',regId,tm)
+    ]);
+    return {land,temp};
+  }));
 
   // KMA OpenAPI 에러(서비스키 미등록·한도초과·활용신청 필요 등) 감지
   const kmaErr=(d)=>{
@@ -737,6 +755,11 @@ async function doLoad(){
       wx=await fetchMid(dist.midRegId,ST.dayOff);
     }
     render(wx);
+    // 화면을 띄운 뒤, 다른 날짜 탭에 쓸 예보를 미리 받아 둔다 (탭을 누르면 바로 뜨게)
+    setTimeout(()=>{
+      if(ST.dayOff<=3) fetchMid(dist.midRegId,4).catch(()=>{});
+      else fetchShort(dist.la,dist.lo,1).catch(()=>{});
+    },300);
   }catch(e){
     document.getElementById('errmsg').textContent=e.message;
     show('errbox');

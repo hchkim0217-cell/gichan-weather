@@ -43,8 +43,18 @@ function prevShortBase(base_date, base_time) {
   return { base_date: ymd, base_time: '2300' };
 }
 
+// ── 캐시 ─────────────────────────────────────────────────────────────
+// 주소에 발표시각(base_time·tmFc)이 들어가므로 같은 주소의 정상 응답은 바뀌지 않는다.
+// Vercel 서울 캐시(s-maxage)와 폰 브라우저(max-age)에 저장해 두 번째부터는 기상청을 거치지 않는다.
+// 실패·대체 응답은 저장하지 않거나 짧게만 저장해 금방 다시 시도한다.
+const CACHE_LONG = 'public, max-age=600, s-maxage=21600, stale-while-revalidate=3600';
+const CACHE_SHORT = 'public, max-age=60, s-maxage=300';
+const NO_STORE = 'no-store';
+const setCache = (res, v) => res.setHeader('Cache-Control', v);
+
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
+  setCache(res, NO_STORE);
   const KEY = process.env.KMA_API_KEY;
   const { type, nx, ny, base_date, base_time, regId, tmFc } = req.query;
 
@@ -62,7 +72,7 @@ export default async function handler(req, res) {
 
     const first = await kmaFetchJson(makeUrl(base_date, base_time));
     const ok = r => r.data?.response?.header?.resultCode === '00';
-    if (ok(first)) return res.status(200).json(first.data);
+    if (ok(first)) { setCache(res, CACHE_LONG); return res.status(200).json(first.data); }
 
     // 단기예보: 요청한 발표가 실패하면 직전 발표(3시간 전)로 대신 준다.
     // 화면은 예보 날짜·시각 기준으로 묶으므로 이전 발표여도 그대로 표시된다.
@@ -71,6 +81,7 @@ export default async function handler(req, res) {
       const second = await kmaFetchJson(makeUrl(pb.base_date, pb.base_time));
       if (ok(second)) {
         res.setHeader('X-Fallback-Base', `${pb.base_date}${pb.base_time}`);
+        setCache(res, CACHE_SHORT);
         return res.status(200).json(second.data);
       }
     }
@@ -86,17 +97,12 @@ export default async function handler(req, res) {
     const svc = type === 'mid_land2' ? 'getMidLandFcst' : 'getMidTa';
     const url = `https://apihub.kma.go.kr/api/typ02/openApi/MidFcstInfoService/${svc}`
       + `?pageNo=1&numOfRows=10&dataType=JSON&regId=${regId}&tmFc=${tmFc}&authKey=${KEY}`;
-    try {
-      const r = await fetch(url);
-      const text = await r.text();
-      try {
-        return res.status(200).json(JSON.parse(text));
-      } catch {
-        return res.status(200).json({ error: 'JSON 아님', raw: text.substring(0, 180), type });
-      }
-    } catch (e) {
-      return res.status(500).json({ error: e.message, type });
+    const r = await kmaFetchJson(url);
+    if (r.data) {
+      if (r.data?.response?.header?.resultCode === '00') setCache(res, CACHE_LONG);
+      return res.status(200).json(r.data);
     }
+    return res.status(503).json({ error: r.error, type });
   }
 
   // 중기예보 typ01 raw → 변환 (구버전 호환용. 파싱이 불안정해 mid_land2/mid_temp2 사용 권장)
@@ -115,7 +121,7 @@ async function handleMidTyp01(res, KEY, type, regId, tmFc) {
     + `?reg=${regId}&tmfc1=${tmfc10}&tmfc2=${tmfc10}&disp=0&help=0&authKey=${KEY}`;
 
   try {
-    const r = await fetch(url);
+    const r = await fetch(url, { signal: AbortSignal.timeout(KMA_TIMEOUT_MS) });
     // typ01 텍스트는 EUC-KR로 내려온다. r.text()로 읽으면 하늘상태(wf) 한글이 깨진다.
     const buf = await r.arrayBuffer();
     let text;
@@ -140,6 +146,8 @@ async function handleMidTyp01(res, KEY, type, regId, tmFc) {
       ? parseMidLand(text, regId, baseDate)
       : parseMidTemp(text, regId, baseDate);
 
+    // 파싱된 값이 있을 때만 저장 (regId만 있으면 빈 응답)
+    if (Object.keys(item).length > 1) setCache(res, CACHE_LONG);
     return res.status(200).json({
       response: {
         header: { resultCode: '00', resultMsg: 'NORMAL_SERVICE' },
