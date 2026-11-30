@@ -297,7 +297,11 @@ async function fetchShort(la,lo,dayOff){
   const reqs=[fetch(`/api/weather?type=short&nx=${nx}&ny=${ny}&base_date=${sb.base_date}&base_time=${sb.base_time}`)];
   if(dayOff===0) reqs.push(fetch(`/api/weather?type=ultra_short&nx=${nx}&ny=${ny}&base_date=${ub.base_date}&base_time=${ub.base_time}`));
   const responses=await Promise.all(reqs);
-  if(!responses[0].ok) throw new Error(`단기예보 오류 ${responses[0].status}`);
+  if(!responses[0].ok){
+    let why='';
+    try{ why=(await responses[0].json())?.error||''; }catch{}
+    throw new Error(`단기예보 오류 ${responses[0].status}${why?` — ${why}`:''} (기상청 일시 장애일 수 있음 · 잠시 후 재시도)`);
+  }
   const sData=await responses[0].json();
   if(sData.response?.header?.resultCode!=='00')throw new Error(`기상청: ${sData.response?.header?.resultMsg}`);
 

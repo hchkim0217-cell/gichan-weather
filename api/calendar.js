@@ -630,7 +630,8 @@ export default async function handler(req, res) {
   // 실패 결과는 캐시하지 않는다 — 예전에는 오류 일정이 CDN에 최대 1시간 30분 남아 있었다
   res.setHeader('Cache-Control', shortErr
     ? 'no-store'
-    : 'public, s-maxage=1800, stale-while-revalidate=3600');
+    // 구글 캘린더가 가져갈 때 기상청을 기다리지 않도록, 캐시가 오래돼도 일단 바로 주고 뒤에서 갱신한다
+    : 'public, s-maxage=1800, stale-while-revalidate=86400');
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.status(200).send(cal);
 }
