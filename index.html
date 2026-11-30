@@ -295,7 +295,9 @@ const FMEMO=new Map(), FMEMO_TTL=10*60*1000;
 function cfetch(url){
   const hit=FMEMO.get(url);
   if(hit&&Date.now()-hit.t<FMEMO_TTL) return hit.p.then(r=>r.clone());
-  const p=fetch(url).then(r=>{ if(!r.ok) FMEMO.delete(url); return r; },e=>{ FMEMO.delete(url); throw e; });
+  // 실패도 2분은 기억한다 — 기상청이 계속 응답하지 않는 자료를 탭 누를 때마다 다시 기다리지 않게
+  const failSoon=()=>{ const h=FMEMO.get(url); if(h) h.t=Date.now()-(FMEMO_TTL-2*60*1000); };
+  const p=fetch(url).then(r=>{ if(!r.ok) failSoon(); return r; },e=>{ failSoon(); throw e; });
   FMEMO.set(url,{t:Date.now(),p});
   return p.then(r=>r.clone());
 }
