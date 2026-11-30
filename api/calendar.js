@@ -58,14 +58,54 @@ function toGrid(lat, lon) {
   return { nx: Math.floor(ra * Math.sin(theta) + XO + .5), ny: Math.floor(ro - ra * Math.cos(theta) + YO + .5) };
 }
 
-function getShortBase() {
+// back=0 최신 발표, 1 직전 발표(3시간 전), 2 그 전…
+function getShortBase(back = 0) {
   const now = kstNow(), BT = [2, 5, 8, 11, 14, 17, 20, 23];
   const cur = now.getUTCHours() * 60 + now.getUTCMinutes();
   let bh = 23, found = false;
   const bd = new Date(now);
   for (let i = BT.length - 1; i >= 0; i--) { if (cur >= BT[i] * 60 + 10) { bh = BT[i]; found = true; break; } }
   if (!found) { bd.setUTCDate(bd.getUTCDate() - 1); bh = 23; }
+  for (let i = 0; i < back; i++) {
+    const idx = BT.indexOf(bh);
+    if (idx > 0) bh = BT[idx - 1];
+    else { bd.setUTCDate(bd.getUTCDate() - 1); bh = 23; }
+  }
   return { base_date: ymd(bd), base_time: String(bh).padStart(2, '0') + '00' };
+}
+
+// ── 기상청 호출 공통: 시간 제한 + 재시도 ─────────────────────────────
+// 기상청 apihub는 가끔 {"result":{"status":500,...}}을 주거나 수십 초씩 멈춘다.
+// 한 번 실패로 캘린더 전체가 오류가 되지 않도록 시간 제한을 두고 다시 시도한다.
+// 2026-11-30 실측: 단기예보 7~17초, 중기예보 55~65초까지 걸린 적이 있다
+const KMA_TIMEOUT_MS = 20000;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function kmaFetch(url, timeout = KMA_TIMEOUT_MS) {
+  return fetch(url, { signal: AbortSignal.timeout(timeout) });
+}
+
+async function kmaFetchJson(url, tries = 2) {
+  let lastErr = null;
+  for (let i = 0; i < tries; i++) {
+    if (i) await sleep(800);
+    try {
+      const r = await kmaFetch(url);
+      const txt = await r.text();
+      let data;
+      try { data = JSON.parse(txt); }
+      catch { lastErr = new Error(`HTTP ${r.status} · JSON 아님: ${txt.substring(0, 100)}`); continue; }
+      const st = data?.result?.status;
+      if ((st && st >= 500) || r.status >= 500) {
+        lastErr = new Error(`기상청 서버 오류 ${st || r.status}: ${data?.result?.message || ''}`.trim());
+        continue;
+      }
+      return data;
+    } catch (e) {
+      lastErr = new Error(e?.name === 'TimeoutError' ? `기상청 응답 지연 (${KMA_TIMEOUT_MS / 1000}초 초과)` : e.message);
+    }
+  }
+  throw lastErr;
 }
 
 // 중기예보 발표시각을 k회 거슬러 올라가 반환한다 (k=0 최신, 1 직전, 2 그 전…).
@@ -121,16 +161,28 @@ function findRain(hourly) {
 // ── 예보 수집 ────────────────────────────────────────────────────────
 async function fetchShortDays(origin, la, lo) {
   const { nx, ny } = toGrid(la, lo);
-  const sb = getShortBase();
-  const url = `https://apihub.kma.go.kr/api/typ02/openApi/VilageFcstInfoService_2.0/getVilageFcst`
-    + `?pageNo=1&numOfRows=1200&dataType=JSON&base_date=${sb.base_date}&base_time=${sb.base_time}`
-    + `&nx=${nx}&ny=${ny}&authKey=${process.env.KMA_API_KEY}`;
 
-  const r = await fetch(url);
-  const data = await r.json();
-  if (data?.response?.header?.resultCode !== '00') {
-    throw new Error(`단기예보 실패 — ${data?.response?.header?.resultMsg || JSON.stringify(data).substring(0, 180)}`);
+  // 최신 발표가 실패하면 직전 발표(3시간 전)로 한 번 더 시도한다 — 직전 발표도 3일치를 담고 있다
+  let data = null, sb = null, fellBack = false;
+  const errs = [];
+  for (let back = 0; back < 2 && !data; back++) {
+    sb = getShortBase(back);
+    // index.html과 같은 1300행 — 1200이면 3일차 마지막 시간대가 잘릴 수 있다
+    const url = `https://apihub.kma.go.kr/api/typ02/openApi/VilageFcstInfoService_2.0/getVilageFcst`
+      + `?pageNo=1&numOfRows=1300&dataType=JSON&base_date=${sb.base_date}&base_time=${sb.base_time}`
+      + `&nx=${nx}&ny=${ny}&authKey=${process.env.KMA_API_KEY}`;
+    try {
+      const d = await kmaFetchJson(url);
+      if (d?.response?.header?.resultCode === '00' && d?.response?.body?.items?.item?.length) {
+        data = d; fellBack = back > 0;
+      } else {
+        errs.push(`${sb.base_time}발표: ${d?.response?.header?.resultMsg || JSON.stringify(d).substring(0, 120)}`);
+      }
+    } catch (e) {
+      errs.push(`${sb.base_time}발표: ${e.message}`);
+    }
   }
+  if (!data) throw new Error(`단기예보 실패 — ${errs.join(' / ')}`);
 
   const grp = {};
   for (const it of data.response.body.items.item) {
@@ -158,7 +210,7 @@ async function fetchShortDays(origin, la, lo) {
     if (!byDate[d.date]) byDate[d.date] = [];
     byDate[d.date].push({ h, t, rh, p, rain, pty });
   }
-  return byDate;
+  return { byDate, base: sb, fellBack };
 }
 
 // 중기육상예보 구역코드(광역) 매핑 — 기온은 도시코드, 육상은 광역코드로 체계가 다르다
@@ -201,10 +253,10 @@ async function fetchMid(origin, regId) {
     const url = `https://apihub.kma.go.kr/api/typ02/openApi/MidFcstInfoService/${svc}`
       + `?pageNo=1&numOfRows=10&dataType=JSON&regId=${reg}&tmFc=${tm}&authKey=${KEY}`;
     try {
-      const r = await fetch(url);
+      const r = await kmaFetch(url);
       const txt = await r.text();
       try { return JSON.parse(txt); } catch { return { __raw: txt.substring(0, 200) }; }
-    } catch (e) { return { __err: e.message }; }
+    } catch (e) { return { __err: e?.name === 'TimeoutError' ? '기상청 응답 지연' : e.message }; }
   };
 
   const kmaErr = d => {
@@ -255,7 +307,7 @@ async function callT01(KEY, kind, reg, tmFc) {
   const url = `https://apihub.kma.go.kr/api/typ01/url/${phpFile}`
     + `?reg=${reg}&tmfc1=${tmfc10}&tmfc2=${tmfc10}&disp=0&help=0&authKey=${KEY}`;
   try {
-    const r = await fetch(url);
+    const r = await kmaFetch(url);
     const buf = await r.arrayBuffer();
     let text;
     try {
@@ -447,13 +499,38 @@ export default async function handler(req, res) {
 
   const events = [];
   let warn = '';
+  let shortErr = null;
 
   try {
-    const shortByDate = await fetchShortDays(origin, la, lo);
+    // 단기·중기를 동시에 받는다 (순서대로 받으면 기상청이 느릴 때 수십 초가 쌓인다)
+    const [shortRes, midRes] = await Promise.allSettled([
+      fetchShortDays(origin, la, lo),
+      days > 3 ? fetchMid(origin, reg) : Promise.resolve(null)
+    ]);
+
+    // 단기예보가 실패해도 중기예보(4일차~)는 그대로 발행한다
+    let shortByDate = {}, shortFellBack = false, shortBase = null;
+    if (shortRes.status === 'fulfilled') {
+      shortByDate = shortRes.value.byDate;
+      shortFellBack = shortRes.value.fellBack;
+      shortBase = shortRes.value.base;
+    } else {
+      shortErr = shortRes.reason?.message || String(shortRes.reason);
+    }
+
     let mid = null;
-    if (days > 3) {
-      try { mid = await fetchMid(origin, reg); } catch (e) { warn = `중기예보 조회 실패 — ${e.message}`; }
-      if (mid && mid.err) warn = `중기예보 — ${mid.err}`;
+    if (midRes.status === 'fulfilled') mid = midRes.value;
+    else warn = `중기예보 조회 실패 — ${midRes.reason?.message || midRes.reason}`;
+    if (mid && mid.err) warn = `중기예보 — ${mid.err}`;
+
+    if (shortErr) {
+      const dstr = dateStr(0);
+      events.push(buildEvent({
+        uid: `err-${dstr}-${reg}@gichan-weather`, stamp, date: dstr,
+        summary: '⚠️ 날씨 예보 조회 실패',
+        description: `${shortErr}\n\n기상청 서버 일시 장애일 가능성이 큽니다. 다음 갱신 때 자동으로 다시 조회합니다.\n오늘~모레 판정은 앱에서 확인하세요.\n\n${APP_URL}`,
+        location: name
+      }));
     }
 
     for (let off = 0; off < days; off++) {
@@ -510,7 +587,8 @@ export default async function handler(req, res) {
         desc.push('[강수시간] 강수 예보 없음');
       }
       if (wf) desc.push(`[하늘상태] ${wf}`);
-      desc.push(`[예보구분] ${src}${src === '중기예보' ? ' (오차 큼 · 참고용)' : ''}${partial ? ' · 잔여 시간대 기준' : ''}`);
+      desc.push(`[예보구분] ${src}${src === '중기예보' ? ' (오차 큼 · 참고용)' : ''}${partial ? ' · 잔여 시간대 기준' : ''}`
+        + `${src === '단기예보' && shortFellBack ? ` · 직전 발표(${shortBase.base_time.substring(0, 2)}시) 기준 — 최신 발표 조회 실패` : ''}`);
       desc.push('');
       desc.push(`현장 상세 확인 ${APP_URL}`);
 
@@ -520,7 +598,9 @@ export default async function handler(req, res) {
       }));
     }
   } catch (e) {
-    // 예보 전체 실패 시에도 캘린더 구독이 깨지지 않도록 안내 일정 1건 발행
+    // 예상 못 한 오류에도 캘린더 구독이 깨지지 않도록 안내 일정 1건 발행
+    shortErr = shortErr || e.message;
+    events.length = 0;
     const dstr = dateStr(0);
     events.push(buildEvent({
       uid: `err-${dstr}-${reg}@gichan-weather`, stamp, date: dstr,
@@ -547,7 +627,10 @@ export default async function handler(req, res) {
 
   res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
   res.setHeader('Content-Disposition', 'inline; filename="gichan-weather.ics"');
-  res.setHeader('Cache-Control', 'public, s-maxage=1800, stale-while-revalidate=3600');
+  // 실패 결과는 캐시하지 않는다 — 예전에는 오류 일정이 CDN에 최대 1시간 30분 남아 있었다
+  res.setHeader('Cache-Control', shortErr
+    ? 'no-store'
+    : 'public, s-maxage=1800, stale-while-revalidate=3600');
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.status(200).send(cal);
 }
